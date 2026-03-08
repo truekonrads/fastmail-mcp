@@ -1,26 +1,41 @@
-app = "fastmail-mcp"
-primary_region = "sin"
+# fly.toml app configuration file generated for fastmail-mcp-dawn-morning-4887 on 2026-03-08T21:19:22+08:00
+#
+# See https://fly.io/docs/reference/configuration/ for information about how to use this file.
+#
+
+app = 'fastmail-mcp-dawn-morning-4887'
+primary_region = 'sin'
 
 [build]
-  dockerfile = "Dockerfile"
+  dockerfile = 'Dockerfile'
 
 [env]
-  NODE_ENV = "production"
-  HOST = "0.0.0.0"
-  PORT = "3000"
+  HOST = '0.0.0.0'
+  NODE_ENV = 'production'
+  PORT = '3000'
+  DB_PATH = '/app/data/fastmail-mcp.db'
+
+[mounts]
+  source = 'fmcp_data'
+  destination = '/app/data'
 
 [http_service]
   internal_port = 3000
   force_https = true
-  auto_stop_machines = "suspend"
+  auto_stop_machines = 'suspend'
   auto_start_machines = true
   min_machines_running = 1
-  processes = ["app"]
+  processes = ['app']
 
   [[http_service.checks]]
-    interval = "15s"
-    timeout = "5s"
-    grace_period = "20s"
-    method = "get"
-    path = "/.well-known/oauth-protected-resource/mcp"
+    interval = '15s'
+    timeout = '5s'
+    grace_period = '20s'
+    method = 'get'
+    path = '/.well-known/oauth-protected-resource'
 
+[[vm]]
+  memory = '256mb'
+  cpu_kind = 'shared'
+  cpus = 1
+  memory_mb = 256

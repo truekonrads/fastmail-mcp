@@ -119,6 +119,10 @@ This server now supports Streamable HTTP MCP with OAuth 2.1 endpoints for ChatGP
    ```bash
    export FASTMAIL_API_TOKEN="your_fastmail_token"
    export OAUTH_JWT_SECRET="a-long-random-secret"
+   export OAUTH_CLIENT_ID="your-chatgpt-client-id"
+   export OAUTH_CLIENT_SECRET="a-long-random-client-secret"
+   export OAUTH_LOGIN_USERNAME="your-username"
+   export OAUTH_LOGIN_PASSWORD="your-password"
    # Optional but recommended for deployment:
    export PUBLIC_BASE_URL="https://your-domain.com"
    export OAUTH_ISSUER_URL="https://your-domain.com"
@@ -136,6 +140,13 @@ This server now supports Streamable HTTP MCP with OAuth 2.1 endpoints for ChatGP
    - Protected resource metadata: `https://your-domain.com/.well-known/oauth-protected-resource/mcp`
 
 4. Complete OAuth in ChatGPT and call tools.
+
+Security defaults:
+- Dynamic client registration (`/register`) is disabled by default.
+- OAuth authorize flow requires a local login page by default.
+- To change defaults:
+  - `OAUTH_ENABLE_DYNAMIC_CLIENT_REGISTRATION=true` enables dynamic client registration.
+  - `OAUTH_REQUIRE_LOGIN=false` disables the authorization login gate (not recommended).
 
 Local/dev stdio mode is still available with:
 ```bash
