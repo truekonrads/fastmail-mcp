@@ -1798,6 +1798,14 @@ async function runHttpServer(): Promise<void> {
   const resourceMetadata = buildResourceMetadata(resourceUrl, oauthIssuer, scopesSupported);
   const resourceMetadataUrl = `${publicBaseUrl}${metadataPathWithResource}`;
 
+  app.use((req: any, res: any, next: any) => {
+    const start = Date.now();
+    res.on('finish', () => {
+      console.error(`${req.method} ${req.path} ${res.statusCode} ${Date.now() - start}ms`);
+    });
+    next();
+  });
+
   app.get(metadataPath, (_req: any, res: any) => {
     res.json(resourceMetadata);
   });
@@ -1811,6 +1819,7 @@ async function runHttpServer(): Promise<void> {
       '/.well-known/oauth-authorization-server',
       '/register',
       '/authorize',
+      '/authorize/login',
       '/token'
     ]);
 
@@ -1863,13 +1872,11 @@ async function runHttpServer(): Promise<void> {
           return;
         }
 
+        // Close previous session if one exists (allow reconnection)
         if (activeSessionId && transports[activeSessionId]) {
-          res.status(409).json({
-            jsonrpc: '2.0',
-            error: { code: -32000, message: 'Another MCP session is already active' },
-            id: null
-          });
-          return;
+          await transports[activeSessionId].close?.();
+          delete transports[activeSessionId];
+          activeSessionId = null;
         }
 
         transport = new StreamableHTTPServerTransport({
@@ -1914,6 +1921,15 @@ async function runHttpServer(): Promise<void> {
     await transports[sessionId].handleRequest(req, res);
   };
 
+  app.get('/', (_req: any, res: any) => {
+    res.json({
+      name: 'Fastmail MCP Server',
+      mcp_endpoint: `${publicBaseUrl}/mcp`,
+      oauth_metadata: `${oauthIssuer}/.well-known/oauth-authorization-server`,
+      resource_metadata: resourceMetadataUrl
+    });
+  });
+
   app.post('/mcp', authenticate, handleMcpPost);
   app.get('/mcp', authenticate, handleMcpGetOrDelete);
   app.delete('/mcp', authenticate, handleMcpGetOrDelete);
@@ -1941,8 +1957,7 @@ async function runServer(): Promise<void> {
   await runHttpServer();
 }
 
-runServer().catch(() => {
-  // Avoid logging raw error objects to prevent accidental PII leakage
-  console.error('Fastmail MCP server failed to start');
+runServer().catch((err) => {
+  console.error('Fastmail MCP server failed to start:', err);
   process.exit(1);
 });

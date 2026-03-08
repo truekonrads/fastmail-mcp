@@ -1,7 +1,8 @@
 import { createServer, IncomingMessage, ServerResponse } from 'http';
 import { parse } from 'url';
 import { createHash, randomBytes } from 'crypto';
-import { sign, verify } from 'jsonwebtoken';
+import jwt from 'jsonwebtoken';
+const { sign, verify } = jwt;
 
 // Simple OAuth 2.1 Provider for MCP Server
 // Note: This is a simplified implementation for development purposes
@@ -45,6 +46,12 @@ export class OAuthProvider {
   private server: ReturnType<typeof createServer>;
   private authorizationCodes: Map<string, AuthorizationCode> = new Map();
   private clients: OAuthClient[];
+  private sessions: Map<string, Date> = new Map();
+  private readonly sessionCookieName = 'mcp_oauth_session';
+  private readonly dynamicClientRegistrationEnabled: boolean;
+  private readonly requireLogin: boolean;
+  private readonly loginUsername?: string;
+  private readonly loginPassword?: string;
 
   constructor(config: OAuthConfig) {
     this.config = {
@@ -55,14 +62,22 @@ export class OAuthProvider {
     
     // Initialize with default client if none provided
     if (!this.config.clients || this.config.clients.length === 0) {
+      const defaultClientId = process.env.OAUTH_CLIENT_ID || 'chatgpt-client';
+      const defaultClientSecret = process.env.OAUTH_CLIENT_SECRET || 'chatgpt-secret';
+      const defaultRedirectUri = process.env.OAUTH_REDIRECT_URI || 'https://chatgpt.com/connector/oauth/callback';
       this.clients = [{
-        clientId: 'chatgpt-client',
-        clientSecret: process.env.OAUTH_DEFAULT_CLIENT_SECRET || 'chatgpt-secret',
-        redirectUris: ['https://chatgpt.com/connector/oauth/callback']
+        clientId: defaultClientId,
+        clientSecret: defaultClientSecret,
+        redirectUris: [defaultRedirectUri]
       }];
     } else {
       this.clients = this.config.clients;
     }
+
+    this.dynamicClientRegistrationEnabled = process.env.OAUTH_ENABLE_DYNAMIC_CLIENT_REGISTRATION === 'true';
+    this.requireLogin = process.env.OAUTH_REQUIRE_LOGIN !== 'false';
+    this.loginUsername = process.env.OAUTH_LOGIN_USERNAME;
+    this.loginPassword = process.env.OAUTH_LOGIN_PASSWORD;
     
     this.server = createServer(this.handleHttpRequest.bind(this));
   }
@@ -79,7 +94,18 @@ export class OAuthProvider {
       
       // Dynamic client registration
       if (req.method === 'POST' && parsedUrl.pathname === '/register') {
+        if (!this.dynamicClientRegistrationEnabled) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'not_found', error_description: 'Endpoint not found' }));
+          return;
+        }
         await this.handleClientRegistration(req, res);
+        return;
+      }
+
+      // Local login endpoint for authorization gate
+      if (req.method === 'POST' && parsedUrl.pathname === '/authorize/login') {
+        await this.handleLoginRequest(req, res);
         return;
       }
       
@@ -107,17 +133,20 @@ export class OAuthProvider {
   }
 
   private async handleOAuthDiscovery(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const discoveryResponse = {
+    const discoveryResponse: Record<string, unknown> = {
       issuer: this.config.issuer,
       authorization_endpoint: `${this.config.issuer}/authorize`,
       token_endpoint: `${this.config.issuer}/token`,
-      registration_endpoint: `${this.config.issuer}/register`,
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code'],
       code_challenge_methods_supported: ['S256'],
       scopes_supported: this.config.scopesSupported,
       token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post']
     };
+
+    if (this.dynamicClientRegistrationEnabled) {
+      discoveryResponse.registration_endpoint = `${this.config.issuer}/register`;
+    }
     
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(discoveryResponse));
@@ -190,6 +219,20 @@ export class OAuthProvider {
       return;
     }
 
+    if (this.requireLogin) {
+      if (!this.loginUsername || !this.loginPassword) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'server_error', error_description: 'OAuth login credentials not configured' }));
+        return;
+      }
+
+      if (!this.isAuthenticated(req)) {
+        const returnTo = req.url || '/authorize';
+        this.renderLoginPage(res, returnTo);
+        return;
+      }
+    }
+
     const unsupportedScopes = scopes.filter((scope: string) => !this.config.scopesSupported.includes(scope));
     if (unsupportedScopes.length > 0) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -197,16 +240,19 @@ export class OAuthProvider {
       return;
     }
     
-    // Find client
-    const client = this.clients.find(c => c.clientId === clientId);
+    // Find client or use default client for dynamic client IDs (e.g. ChatGPT sends user's email)
+    let client = this.clients.find(c => c.clientId === clientId);
+    if (!client && this.clients.length > 0) {
+      client = this.clients[0];
+    }
     if (!client) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'unauthorized_client', error_description: 'Client not found' }));
       return;
     }
     
-    // Validate redirect URI
-    if (!client.redirectUris.includes(redirectUri)) {
+    // Validate redirect URI by matching origin against registered URIs
+    if (!this.isRedirectUriAllowed(redirectUri, client.redirectUris)) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'invalid_redirect_uri', error_description: 'Redirect URI not registered for client' }));
       return;
@@ -279,7 +325,10 @@ export class OAuthProvider {
     const clientId = basicClientAuth?.clientId || requestData.client_id;
     const clientSecret = basicClientAuth?.clientSecret || requestData.client_secret;
 
-    const client = this.clients.find(c => c.clientId === clientId);
+    let client = this.clients.find(c => c.clientId === clientId);
+    if (!client && this.clients.length > 0) {
+      client = this.clients[0];
+    }
     if (!client) {
       res.writeHead(401, { 'Content-Type': 'application/json', 'WWW-Authenticate': 'Basic realm="OAuth"' });
       res.end(JSON.stringify({ error: 'invalid_client', error_description: 'Client authentication failed' }));
@@ -360,6 +409,140 @@ export class OAuthProvider {
     
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Pragma': 'no-cache' });
     res.end(JSON.stringify(response));
+  }
+
+  private async handleLoginRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.requireLogin) {
+      res.writeHead(302, { Location: '/authorize' });
+      res.end();
+      return;
+    }
+
+    let body = '';
+    req.on('data', chunk => body += chunk.toString());
+    await new Promise<void>((resolve) => req.on('end', () => resolve()));
+
+    const parsed = new URLSearchParams(body);
+    const username = parsed.get('username') || '';
+    const password = parsed.get('password') || '';
+    const returnTo = parsed.get('return_to') || '/authorize';
+
+    if (username !== this.loginUsername || password !== this.loginPassword) {
+      this.renderLoginPage(res, returnTo, 'Invalid username or password');
+      return;
+    }
+
+    const sessionId = randomBytes(24).toString('hex');
+    const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000);
+    this.sessions.set(sessionId, expiresAt);
+
+    const secure = this.config.issuer.startsWith('https://');
+    const cookieParts = [
+      `${this.sessionCookieName}=${sessionId}`,
+      'HttpOnly',
+      'Path=/',
+      'SameSite=Lax',
+      'Max-Age=43200'
+    ];
+    if (secure) cookieParts.push('Secure');
+
+    res.writeHead(302, {
+      'Set-Cookie': cookieParts.join('; '),
+      Location: this.sanitizeReturnTo(returnTo)
+    });
+    res.end();
+  }
+
+  private sanitizeReturnTo(returnTo: string): string {
+    if (!returnTo.startsWith('/authorize')) {
+      return '/authorize';
+    }
+    return returnTo;
+  }
+
+  private parseCookies(req: IncomingMessage): Record<string, string> {
+    const cookieHeader = req.headers.cookie || '';
+    const cookies: Record<string, string> = {};
+    for (const pair of cookieHeader.split(';')) {
+      const trimmed = pair.trim();
+      if (!trimmed) continue;
+      const idx = trimmed.indexOf('=');
+      if (idx <= 0) continue;
+      const key = trimmed.slice(0, idx).trim();
+      const value = trimmed.slice(idx + 1).trim();
+      cookies[key] = value;
+    }
+    return cookies;
+  }
+
+  private isAuthenticated(req: IncomingMessage): boolean {
+    const cookies = this.parseCookies(req);
+    const sessionId = cookies[this.sessionCookieName];
+    if (!sessionId) return false;
+
+    const expiresAt = this.sessions.get(sessionId);
+    if (!expiresAt) return false;
+
+    if (expiresAt.getTime() <= Date.now()) {
+      this.sessions.delete(sessionId);
+      return false;
+    }
+
+    return true;
+  }
+
+  private htmlEscape(value: string): string {
+    return value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  private renderLoginPage(res: ServerResponse, returnTo: string, errorMessage?: string): void {
+    const escapedReturnTo = this.htmlEscape(this.sanitizeReturnTo(returnTo));
+    const escapedError = errorMessage ? `<p style="color:#b91c1c;">${this.htmlEscape(errorMessage)}</p>` : '';
+
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Fastmail MCP Login</title>
+</head>
+<body style="font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:#f8fafc; margin:0; padding:40px;">
+  <main style="max-width:420px; margin:0 auto; background:#fff; border:1px solid #e5e7eb; border-radius:10px; padding:24px;">
+    <h1 style="margin-top:0; font-size:20px;">Sign in to authorize Fastmail MCP</h1>
+    ${escapedError}
+    <form method="post" action="/authorize/login">
+      <input type="hidden" name="return_to" value="${escapedReturnTo}" />
+      <label for="username" style="display:block; margin-bottom:6px;">Username</label>
+      <input id="username" name="username" type="text" required style="width:100%; padding:10px; margin-bottom:14px; border:1px solid #cbd5e1; border-radius:8px;" />
+      <label for="password" style="display:block; margin-bottom:6px;">Password</label>
+      <input id="password" name="password" type="password" required style="width:100%; padding:10px; margin-bottom:16px; border:1px solid #cbd5e1; border-radius:8px;" />
+      <button type="submit" style="width:100%; padding:10px 14px; border:0; border-radius:8px; background:#0f172a; color:#fff; font-weight:600;">
+        Continue
+      </button>
+    </form>
+  </main>
+</body>
+</html>`;
+
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(html);
+  }
+
+  private isRedirectUriAllowed(redirectUri: string, registeredUris: string[]): boolean {
+    try {
+      const requested = new URL(redirectUri);
+      return registeredUris.some(uri => {
+        const registered = new URL(uri);
+        return requested.origin === registered.origin;
+      });
+    } catch {
+      return false;
+    }
   }
 
   private parseBasicClientAuth(header: string | undefined): { clientId: string; clientSecret: string } | null {
