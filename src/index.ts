@@ -1,15 +1,20 @@
 #!/usr/bin/env node
+import { randomUUID } from 'node:crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
 import {
   CallToolRequestSchema,
   ErrorCode,
+  isInitializeRequest,
   ListToolsRequestSchema,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
 import { FastmailAuth, FastmailConfig } from './auth.js';
 import { JmapClient, JmapRequest } from './jmap-client.js';
 import { ContactsCalendarClient } from './contacts-calendar.js';
+import { OAuthProvider } from './oauth-provider.js';
 
 const server = new Server(
   {
@@ -1749,10 +1754,191 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 });
 
-async function runServer() {
+async function runStdioServer(): Promise<void> {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error('Fastmail MCP server running on stdio');
+}
+
+function parsePort(value: string | undefined, fallback: number): number {
+  if (!value) return fallback;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function buildResourceMetadata(resourceUrl: string, authorizationServer: string, scopesSupported: string[]) {
+  return {
+    resource: resourceUrl,
+    authorization_servers: [authorizationServer],
+    scopes_supported: scopesSupported,
+    resource_name: 'Fastmail MCP'
+  };
+}
+
+async function runHttpServer(): Promise<void> {
+  const port = parsePort(resolveEnvValue('PORT', 'MCP_PORT'), 3000);
+  const host = resolveEnvValue('HOST', 'MCP_HOST') || '0.0.0.0';
+  const publicBaseUrl = resolveEnvValue('PUBLIC_BASE_URL') || `http://localhost:${port}`;
+  const resourceUrl = resolveEnvValue('MCP_RESOURCE_URL') || `${publicBaseUrl}/mcp`;
+  const oauthIssuer = resolveEnvValue('OAUTH_ISSUER_URL') || publicBaseUrl;
+  const oauthJwtSecret = resolveEnvValue('OAUTH_JWT_SECRET') || 'change-this-oauth-jwt-secret';
+  const scopesSupported = ['mcp:tools', 'email.read', 'email.write', 'contacts.read', 'calendar.read', 'calendar.write'];
+
+  const oauthProvider = new OAuthProvider({
+    issuer: oauthIssuer,
+    jwtSecret: oauthJwtSecret,
+    scopesSupported
+  });
+
+  const app = createMcpExpressApp({ host });
+  const transports: Record<string, StreamableHTTPServerTransport> = {};
+  let activeSessionId: string | null = null;
+  const metadataPath = '/.well-known/oauth-protected-resource';
+  const metadataPathWithResource = '/.well-known/oauth-protected-resource/mcp';
+  const resourceMetadata = buildResourceMetadata(resourceUrl, oauthIssuer, scopesSupported);
+  const resourceMetadataUrl = `${publicBaseUrl}${metadataPathWithResource}`;
+
+  app.get(metadataPath, (_req: any, res: any) => {
+    res.json(resourceMetadata);
+  });
+
+  app.get(metadataPathWithResource, (_req: any, res: any) => {
+    res.json(resourceMetadata);
+  });
+
+  app.use(async (req: any, res: any, next: any) => {
+    const oauthPaths = new Set([
+      '/.well-known/oauth-authorization-server',
+      '/register',
+      '/authorize',
+      '/token'
+    ]);
+
+    if (oauthPaths.has(req.path)) {
+      await oauthProvider.handleHttpRequest(req, res);
+      return;
+    }
+
+    next();
+  });
+
+  const authenticate = async (req: any, res: any, next: any) => {
+    const authHeader: string | undefined = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.setHeader(
+        'WWW-Authenticate',
+        `Bearer resource_metadata="${resourceMetadataUrl}", error="invalid_token", error_description="Missing bearer token"`
+      );
+      res.status(401).json({ error: 'invalid_token', error_description: 'Missing bearer token' });
+      return;
+    }
+
+    const token = authHeader.slice('Bearer '.length).trim();
+    const verification = await oauthProvider.verifyToken(token, ['mcp:tools']);
+    if (!verification.valid) {
+      const errorCode = verification.error === 'Insufficient scope' ? 'insufficient_scope' : 'invalid_token';
+      res.setHeader(
+        'WWW-Authenticate',
+        `Bearer resource_metadata="${resourceMetadataUrl}", error="${errorCode}", error_description="${verification.error || 'Invalid access token'}"`
+      );
+      res.status(401).json({ error: errorCode, error_description: verification.error || 'Invalid access token' });
+      return;
+    }
+
+    next();
+  };
+
+  const handleMcpPost = async (req: any, res: any) => {
+    try {
+      const sessionId = req.headers['mcp-session-id'] as string | undefined;
+      let transport = sessionId ? transports[sessionId] : undefined;
+
+      if (!transport) {
+        if (!isInitializeRequest(req.body)) {
+          res.status(400).json({
+            jsonrpc: '2.0',
+            error: { code: -32000, message: 'Bad Request: session not initialized' },
+            id: null
+          });
+          return;
+        }
+
+        if (activeSessionId && transports[activeSessionId]) {
+          res.status(409).json({
+            jsonrpc: '2.0',
+            error: { code: -32000, message: 'Another MCP session is already active' },
+            id: null
+          });
+          return;
+        }
+
+        transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => randomUUID(),
+          onsessioninitialized: (newSessionId) => {
+            activeSessionId = newSessionId;
+            transports[newSessionId] = transport!;
+          }
+        });
+
+        transport.onclose = () => {
+          const sid = transport?.sessionId;
+          if (sid && transports[sid]) {
+            delete transports[sid];
+          }
+          if (sid && activeSessionId === sid) {
+            activeSessionId = null;
+          }
+        };
+
+        await server.connect(transport);
+      }
+
+      await transport.handleRequest(req, res, req.body);
+    } catch {
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: '2.0',
+          error: { code: -32603, message: 'Internal server error' },
+          id: null
+        });
+      }
+    }
+  };
+
+  const handleMcpGetOrDelete = async (req: any, res: any) => {
+    const sessionId = req.headers['mcp-session-id'] as string | undefined;
+    if (!sessionId || !transports[sessionId]) {
+      res.status(400).send('Invalid or missing mcp-session-id');
+      return;
+    }
+    await transports[sessionId].handleRequest(req, res);
+  };
+
+  app.post('/mcp', authenticate, handleMcpPost);
+  app.get('/mcp', authenticate, handleMcpGetOrDelete);
+  app.delete('/mcp', authenticate, handleMcpGetOrDelete);
+
+  await new Promise<void>((resolve, reject) => {
+    app.listen(port, host, (error?: Error) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      console.error(`Fastmail MCP server running at ${publicBaseUrl}/mcp`);
+      console.error(`OAuth authorization server metadata: ${oauthIssuer}/.well-known/oauth-authorization-server`);
+      console.error(`OAuth protected resource metadata: ${resourceMetadataUrl}`);
+      resolve();
+    });
+  });
+}
+
+async function runServer(): Promise<void> {
+  const transportMode = (resolveEnvValue('MCP_TRANSPORT') || 'http').toLowerCase();
+  if (transportMode === 'stdio') {
+    await runStdioServer();
+    return;
+  }
+  await runHttpServer();
 }
 
 runServer().catch(() => {

@@ -111,24 +111,36 @@ FASTMAIL_API_TOKEN="your_token" \
   npx --yes github:MadLlama25/fastmail-mcp@v1.6.1 fastmail-mcp
 ```
 
-## Install as a Claude Desktop Extension (DXT)
+## ChatGPT Custom App (OAuth)
 
-You can install this server as a Desktop Extension for Claude Desktop using the packaged `.dxt` file.
+This server now supports Streamable HTTP MCP with OAuth 2.1 endpoints for ChatGPT custom apps.
 
-1. Build and pack:
+1. Set required environment variables:
+   ```bash
+   export FASTMAIL_API_TOKEN="your_fastmail_token"
+   export OAUTH_JWT_SECRET="a-long-random-secret"
+   # Optional but recommended for deployment:
+   export PUBLIC_BASE_URL="https://your-domain.com"
+   export OAUTH_ISSUER_URL="https://your-domain.com"
+   ```
+
+2. Build and run:
    ```bash
    npm run build
-   npx @anthropic-ai/dxt pack
+   npm start
    ```
-   This produces `fastmail-mcp.dxt` in the project root.
 
-2. Install into Claude Desktop:
-   - Open the `.dxt` file, or drag it into Claude Desktop
-   - When prompted:
-     - Fastmail API Token: paste your token (stored encrypted by Claude)
-     - Fastmail Base URL: leave blank to use `https://api.fastmail.com` (default)
+3. Configure ChatGPT custom app:
+   - MCP endpoint: `https://your-domain.com/mcp`
+   - Authorization server metadata: `https://your-domain.com/.well-known/oauth-authorization-server`
+   - Protected resource metadata: `https://your-domain.com/.well-known/oauth-protected-resource/mcp`
 
-3. Use any of the tools (e.g. `get_recent_emails`).
+4. Complete OAuth in ChatGPT and call tools.
+
+Local/dev stdio mode is still available with:
+```bash
+MCP_TRANSPORT=stdio npm start
+```
 
 ## Available Tools (38 Total)
 
@@ -304,7 +316,7 @@ For more detailed error information, check the console output when running the s
 
 ## Privacy & Security
 
-- API tokens are stored encrypted by Claude Desktop when installed via the DXT and are never logged by this server.
+- API tokens are supplied via environment variables and are never logged by this server.
 - The server avoids logging raw errors and sensitive data (tokens, email addresses, identities, attachment names/blobIds) in error messages.
 - Tool responses may include your email metadata/content by design (e.g., listing emails) but internal identifiers and credentials are not disclosed beyond what Fastmail returns for the requested data.
 - If you encounter errors, messages are sanitized and summarized to prevent leaking personal information.
